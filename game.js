@@ -587,6 +587,12 @@ function updateEnemies(delta) {
     enemy.userData.groundingTimer += delta;
     if (enemy.userData.groundingTimer >= 0.1) {
       enemy.userData.groundingTimer = 0;
+      enemy.updateMatrixWorld(true);
+      enemy.userData.model.traverse((object) => {
+        if (object.isSkinnedMesh) {
+          object.skeleton.update();
+        }
+      });
       const bounds = new THREE.Box3().setFromObject(enemy.userData.model, true);
       const groundOffset = bounds.min.y - enemy.position.y;
       if (Number.isFinite(groundOffset)) {
