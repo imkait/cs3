@@ -1,9 +1,19 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { clone as cloneSkinnedModel } from "three/addons/utils/SkeletonUtils.js";
 
 const ARENA_SIZE = 72;
 const PLAYER_HEIGHT = 1.7;
 const ENEMY_COUNT = 5;
+const ENEMY_HEIGHT = 2.4;
+const ENEMY_ATTACK_RANGE = 30;
+const ENEMY_STOP_DISTANCE = 9;
+const ENEMY_RETREAT_DISTANCE = 5;
+const ENEMY_FIRE_INTERVAL = 1.8;
+const ENEMY_ARROW_SPEED = 18;
+const ENEMY_ARROW_DAMAGE = 8;
+const ENEMY_ARROW_LIFETIME = 2.5;
+const ENEMY_ASSET = "./assets/emey.glb";
 const ASSET_BASE = "./assets/kenney_blaster-kit_2.1/Models/GLB format/";
 const ROADS_ASSET_BASE = "./assets/kenney_city-kit-roads/Models/GLB format/";
 const SUBURBAN_ASSET_BASE = "./assets/kenney_city-kit-suburban_20/Models/GLB format/";
@@ -25,12 +35,24 @@ document.querySelector("#game").appendChild(renderer.domElement);
 const clock = new THREE.Clock();
 const raycaster = new THREE.Raycaster();
 const gltfLoader = new GLTFLoader();
+let enemyAssetPromise;
 const keys = new Set();
 const enemies = [];
+const enemyArrows = [];
 const obstacles = [];
 const ammoPickups = [];
 const weaponRig = new THREE.Group();
 const weaponModels = {};
+const enemyArrowShaftGeometry = new THREE.CylinderGeometry(0.018, 0.018, 0.7, 6);
+const enemyArrowHeadGeometry = new THREE.ConeGeometry(0.075, 0.18, 6);
+const enemyArrowFeatherGeometry = new THREE.PlaneGeometry(0.12, 0.18);
+const enemyArrowShaftMaterial = new THREE.MeshStandardMaterial({ color: 0x80552f, roughness: 0.8 });
+const enemyArrowHeadMaterial = new THREE.MeshStandardMaterial({ color: 0xb9c2c7, metalness: 0.7, roughness: 0.35 });
+const enemyArrowFeatherMaterial = new THREE.MeshStandardMaterial({
+  color: 0x9b3024,
+  side: THREE.DoubleSide,
+  roughness: 0.8,
+});
 const weaponTypes = {
   pistol: { label: "手槍", magazine: 12, damage: 50, cooldown: 0.32 },
   rifle: { label: "步槍", magazine: 30, damage: 25, cooldown: 0.1 },
@@ -44,6 +66,7 @@ const state = {
   lastShot: -Infinity,
   yaw: 0,
   pitch: 0,
+  loading: false,
 };
 
 const ui = {
@@ -289,27 +312,48 @@ async function addAmmoPickup(x, y, z) {
   ammoPickups.push(pickup);
 }
 
-function createEnemy(index) {
+function createEnemy(index, template, animations) {
   const enemy = new THREE.Group();
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(0.9, 1.5, 0.55),
-    new THREE.MeshStandardMaterial({ color: 0x8c332b, roughness: 0.8 }),
+  const model = cloneSkinnedModel(template);
+  const bounds = new THREE.Box3().setFromObject(model);
+  const size = bounds.getSize(new THREE.Vector3());
+  const scale = ENEMY_HEIGHT / Math.max(size.y, 0.001);
+  const center = bounds.getCenter(new THREE.Vector3());
+  model.scale.multiplyScalar(scale);
+  model.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
+  model.traverse((object) => {
+    if (object.isMesh) {
+      object.castShadow = true;
+      object.receiveShadow = true;
+      object.userData.enemyRoot = enemy;
+    }
+  });
+  enemy.add(model);
+  const hitbox = new THREE.Mesh(
+    new THREE.BoxGeometry(0.9, ENEMY_HEIGHT, 0.9),
+    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, colorWrite: false, depthWrite: false }),
   );
-  body.position.y = 1.05;
-  body.castShadow = true;
-  enemy.add(body);
-
-  const head = new THREE.Mesh(
-    new THREE.SphereGeometry(0.34, 12, 8),
-    new THREE.MeshStandardMaterial({ color: 0xb17455, roughness: 0.8 }),
-  );
-  head.position.y = 2.05;
-  head.castShadow = true;
-  enemy.add(head);
+  hitbox.position.y = ENEMY_HEIGHT / 2;
+  hitbox.userData.enemyRoot = enemy;
+  enemy.add(hitbox);
 
   const angle = (index / ENEMY_COUNT) * Math.PI * 2;
   enemy.position.set(Math.cos(angle) * 24, 0, Math.sin(angle) * 24);
-  enemy.userData = { health: 100, phase: index * 1.7, speed: 0.8 + index * 0.08 };
+  const mixer = new THREE.AnimationMixer(model);
+  const walkAction = mixer.clipAction(animations.walk);
+  const attackAction = mixer.clipAction(animations.attack);
+  walkAction.play();
+  enemy.userData = {
+    health: 100,
+    speed: 0.8 + index * 0.08,
+    model,
+    groundingTimer: 0,
+    fireTimer: 0.4 + index * 0.3,
+    mixer,
+    walkAction,
+    attackAction,
+    activeAction: walkAction,
+  };
   scene.add(enemy);
   enemies.push(enemy);
 }
@@ -332,6 +376,13 @@ function setWeapon(name) {
   updateHud();
 }
 
+function requestGamePointerLock() {
+  const request = renderer.domElement.requestPointerLock();
+  if (request && typeof request.catch === "function") {
+    request.catch((error) => console.error("無法啟用滑鼠鎖定", error));
+  }
+}
+
 function shoot() {
   if (!state.playing || document.pointerLockElement !== renderer.domElement) {
     return;
@@ -350,10 +401,9 @@ function shoot() {
   state.lastShot = now;
   state.ammo -= 1;
   raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-  const targets = enemies.flatMap((enemy) => enemy.children);
-  const hits = raycaster.intersectObjects(targets, false);
+  const hits = raycaster.intersectObjects(enemies, true);
   if (hits.length > 0) {
-    const enemy = hits[0].object.parent;
+    const enemy = hits[0].object.userData.enemyRoot;
     enemy.userData.health -= weapon.damage;
     showHitMarker();
     if (enemy.userData.health <= 0) {
@@ -462,22 +512,107 @@ function updateAmmoPickups(time) {
   }
 }
 
-function updateEnemies(delta, time) {
+function fireEnemyArrow(enemy) {
+  const origin = enemy.position.clone();
+  origin.y += ENEMY_HEIGHT * 0.7;
+  const target = camera.position.clone();
+  target.y -= 0.25;
+  const direction = target.sub(origin).normalize();
+  origin.addScaledVector(direction, 0.25);
+
+  const arrow = new THREE.Group();
+  const shaft = new THREE.Mesh(enemyArrowShaftGeometry, enemyArrowShaftMaterial);
+  const head = new THREE.Mesh(enemyArrowHeadGeometry, enemyArrowHeadMaterial);
+  head.position.y = 0.42;
+  arrow.add(shaft, head);
+  for (let index = 0; index < 3; index += 1) {
+    const feather = new THREE.Mesh(enemyArrowFeatherGeometry, enemyArrowFeatherMaterial);
+    feather.position.y = -0.25;
+    feather.rotation.y = (index * Math.PI * 2) / 3;
+    arrow.add(feather);
+  }
+  arrow.position.copy(origin);
+  arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+  arrow.userData = { direction, age: 0 };
+  scene.add(arrow);
+  enemyArrows.push(arrow);
+}
+
+function clearEnemyArrows() {
+  for (const arrow of enemyArrows) {
+    scene.remove(arrow);
+  }
+  enemyArrows.length = 0;
+}
+
+function updateEnemyArrows(delta) {
+  for (let index = enemyArrows.length - 1; index >= 0; index -= 1) {
+    const arrow = enemyArrows[index];
+    const previousPosition = arrow.position.clone();
+    arrow.position.addScaledVector(arrow.userData.direction, ENEMY_ARROW_SPEED * delta);
+    arrow.userData.age += delta;
+
+    const closestPoint = new THREE.Line3(previousPosition, arrow.position).closestPointToPoint(
+      camera.position,
+      true,
+      new THREE.Vector3(),
+    );
+    if (closestPoint.distanceTo(camera.position) < 0.65) {
+      scene.remove(arrow);
+      enemyArrows.splice(index, 1);
+      damagePlayer(ENEMY_ARROW_DAMAGE);
+      if (!state.playing) {
+        return;
+      }
+    } else if (arrow.userData.age > ENEMY_ARROW_LIFETIME) {
+      scene.remove(arrow);
+      enemyArrows.splice(index, 1);
+    }
+  }
+}
+
+function updateEnemies(delta) {
   for (const enemy of enemies) {
     const toPlayer = camera.position.clone().sub(enemy.position);
+    toPlayer.y = 0;
     const distance = toPlayer.length();
-    if (distance > 2.4) {
+    const inAttackRange = distance <= ENEMY_ATTACK_RANGE;
+    const nextAction = inAttackRange ? enemy.userData.attackAction : enemy.userData.walkAction;
+    if (nextAction !== enemy.userData.activeAction) {
+      enemy.userData.activeAction.fadeOut(0.15);
+      nextAction.reset().fadeIn(0.15).play();
+      enemy.userData.activeAction = nextAction;
+    }
+    enemy.userData.mixer.update(delta);
+    enemy.userData.groundingTimer += delta;
+    if (enemy.userData.groundingTimer >= 0.1) {
+      enemy.userData.groundingTimer = 0;
+      const bounds = new THREE.Box3().setFromObject(enemy.userData.model, true);
+      const groundOffset = bounds.min.y - enemy.position.y;
+      if (Number.isFinite(groundOffset)) {
+        enemy.userData.model.position.y -= groundOffset;
+      }
+    }
+
+    if (distance > ENEMY_STOP_DISTANCE) {
       enemy.position.addScaledVector(toPlayer.normalize(), delta * enemy.userData.speed);
-    } else if (Math.floor(time * 2) !== Math.floor((time - delta) * 2)) {
-      damagePlayer(4);
+    } else if (distance < ENEMY_RETREAT_DISTANCE) {
+      enemy.position.addScaledVector(toPlayer.normalize(), -delta * enemy.userData.speed);
+    }
+    if (inAttackRange) {
+      enemy.userData.fireTimer -= delta;
+      if (enemy.userData.fireTimer <= 0) {
+        fireEnemyArrow(enemy);
+        enemy.userData.fireTimer = ENEMY_FIRE_INTERVAL;
+      }
     }
     enemy.lookAt(camera.position.x, 1.2, camera.position.z);
-    enemy.position.y = Math.sin(time * 2 + enemy.userData.phase) * 0.04;
   }
 }
 
 function endGame(title, description) {
   state.playing = false;
+  clearEnemyArrows();
   document.exitPointerLock();
   ui.message.querySelector("h1").textContent = title;
   ui.message.querySelector("p").textContent = description;
@@ -485,29 +620,61 @@ function endGame(title, description) {
   ui.message.classList.remove("hidden");
 }
 
-function startGame() {
-  for (const enemy of enemies) {
-    scene.remove(enemy);
+async function startGame() {
+  if (state.loading) {
+    return;
   }
-  enemies.length = 0;
-  for (let index = 0; index < ENEMY_COUNT; index += 1) {
-    createEnemy(index);
+
+  state.loading = true;
+  ui.startButton.disabled = true;
+  ui.startButton.textContent = "載入敵人中…";
+  try {
+    requestGamePointerLock();
+    if (!enemyAssetPromise) {
+      enemyAssetPromise = gltfLoader.loadAsync(ENEMY_ASSET).catch((error) => {
+        enemyAssetPromise = null;
+        throw error;
+      });
+    }
+    const gltf = await enemyAssetPromise;
+    const animations = Object.fromEntries(gltf.animations.map((clip) => [clip.name, clip]));
+    if (!animations.walk || !animations.attack) {
+      throw new Error("emey.glb 必須包含 walk 與 attack 動畫。");
+    }
+
+    for (const enemy of enemies) {
+      scene.remove(enemy);
+    }
+    enemies.length = 0;
+    clearEnemyArrows();
+    for (let index = 0; index < ENEMY_COUNT; index += 1) {
+      createEnemy(index, gltf.scene, animations);
+    }
+    for (const pickup of ammoPickups) {
+      pickup.userData.active = true;
+      pickup.visible = true;
+    }
+    state.playing = true;
+    state.health = 100;
+    state.yaw = 0;
+    state.pitch = 0;
+    state.lastShot = -Infinity;
+    camera.position.set(0, PLAYER_HEIGHT, 12);
+    camera.rotation.set(0, 0, 0);
+    setWeapon("pistol");
+    updateHud();
+    ui.message.classList.add("hidden");
+  } catch (error) {
+    console.error(`無法載入敵人模型 ${ENEMY_ASSET}`, error);
+    document.exitPointerLock();
+    ui.message.querySelector("h1").textContent = "敵人載入失敗";
+    ui.message.querySelector("p").textContent = "請確認 assets/emey.glb 存在且包含 walk、attack 動畫。";
+    ui.message.classList.remove("hidden");
+    ui.startButton.textContent = "重試";
+  } finally {
+    state.loading = false;
+    ui.startButton.disabled = false;
   }
-  for (const pickup of ammoPickups) {
-    pickup.userData.active = true;
-    pickup.visible = true;
-  }
-  state.playing = true;
-  state.health = 100;
-  state.yaw = 0;
-  state.pitch = 0;
-  state.lastShot = -Infinity;
-  camera.position.set(0, PLAYER_HEIGHT, 12);
-  camera.rotation.set(0, 0, 0);
-  setWeapon("pistol");
-  updateHud();
-  ui.message.classList.add("hidden");
-  renderer.domElement.requestPointerLock();
 }
 
 function handleMouseMove(event) {
@@ -526,7 +693,8 @@ function animate() {
   const time = clock.elapsedTime;
   if (state.playing) {
     updatePlayer(delta);
-    updateEnemies(delta, time);
+    updateEnemies(delta);
+    updateEnemyArrows(delta);
   }
   updateAmmoPickups(time);
   renderer.render(scene, camera);
@@ -537,7 +705,7 @@ updateHud();
 ui.startButton.addEventListener("click", startGame);
 renderer.domElement.addEventListener("click", () => {
   if (state.playing) {
-    renderer.domElement.requestPointerLock();
+    requestGamePointerLock();
   }
 });
 document.addEventListener("mousemove", handleMouseMove);
