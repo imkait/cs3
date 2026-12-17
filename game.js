@@ -3,9 +3,13 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { clone as cloneSkinnedModel } from "three/addons/utils/SkeletonUtils.js";
 
 const ARENA_SIZE = 72;
+const ENVIRONMENT_SCALE = 1.6;
 const PLAYER_HEIGHT = 1.7;
+const PLAYER_RADIUS = 0.65;
+const PLAYER_SPAWN = new THREE.Vector3(10, 0, 3);
 const ENEMY_COUNT = 5;
-const ENEMY_HEIGHT = 2.4;
+const ENEMY_HEIGHT = 1.8;
+const ENEMY_RADIUS = 0.55;
 const ENEMY_ATTACK_RANGE = 30;
 const ENEMY_STOP_DISTANCE = 9;
 const ENEMY_RETREAT_DISTANCE = 5;
@@ -14,17 +18,15 @@ const ENEMY_ARROW_SPEED = 18;
 const ENEMY_ARROW_DAMAGE = 8;
 const ENEMY_ARROW_LIFETIME = 2.5;
 const ENEMY_ASSET = "./assets/emey.glb";
+const HORROR_ASSET = "./assets/horror.glb";
 const ASSET_BASE = "./assets/kenney_blaster-kit_2.1/Models/GLB format/";
-const ROADS_ASSET_BASE = "./assets/kenney_city-kit-roads/Models/GLB format/";
-const SUBURBAN_ASSET_BASE = "./assets/kenney_city-kit-suburban_20/Models/GLB format/";
-const CAR_ASSET_BASE = "./assets/kenney_car-kit/Models/GLB format/";
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87939a);
-scene.fog = new THREE.Fog(0x87939a, 25, 70);
+scene.background = new THREE.Color(0x10131a);
+scene.fog = new THREE.Fog(0x10131a, 45, 140);
 
-const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
-camera.position.set(0, PLAYER_HEIGHT, 12);
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 180);
+camera.position.set(PLAYER_SPAWN.x, PLAYER_HEIGHT, PLAYER_SPAWN.z);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -34,8 +36,11 @@ document.querySelector("#game").appendChild(renderer.domElement);
 
 const clock = new THREE.Clock();
 const raycaster = new THREE.Raycaster();
+const arrowRaycaster = new THREE.Raycaster();
 const gltfLoader = new GLTFLoader();
 let enemyAssetPromise;
+let environmentPromise;
+let environmentModel;
 const keys = new Set();
 const enemies = [];
 const enemyArrows = [];
@@ -81,68 +86,22 @@ const ui = {
 };
 
 function createArena() {
-  const hemisphere = new THREE.HemisphereLight(0xdce9ed, 0x394047, 2.2);
+  const hemisphere = new THREE.HemisphereLight(0xd6e0ee, 0x484238, 2.7);
   scene.add(hemisphere);
 
-  const sun = new THREE.DirectionalLight(0xffe6c2, 2.5);
-  sun.position.set(-12, 24, 10);
-  sun.castShadow = true;
-  scene.add(sun);
+  const moonlight = new THREE.DirectionalLight(0xe1e5f0, 2.5);
+  moonlight.position.set(-12, 24, 10);
+  moonlight.castShadow = true;
+  scene.add(moonlight);
 
-  const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(ARENA_SIZE, ARENA_SIZE),
-    new THREE.MeshStandardMaterial({ color: 0x7a7a70, roughness: 0.95 }),
-  );
-  ground.rotation.x = -Math.PI / 2;
-  ground.receiveShadow = true;
-  scene.add(ground);
-
-  addWall(0, 2, -ARENA_SIZE / 2, ARENA_SIZE, 4, 1);
-  addWall(0, 2, ARENA_SIZE / 2, ARENA_SIZE, 4, 1);
-  addWall(-ARENA_SIZE / 2, 2, 0, 1, 4, ARENA_SIZE);
-  addWall(ARENA_SIZE / 2, 2, 0, 1, 4, ARENA_SIZE);
-
-  buildCity();
+  environmentPromise = loadHorrorScene();
+  environmentPromise.catch((error) => {
+    console.error(`無法載入場景模型 ${HORROR_ASSET}`, error);
+  });
 
   addAmmoPickup(-10, 0.75, 3);
   addAmmoPickup(10, 0.75, -8);
   loadWeaponModels();
-}
-
-function addWall(x, y, z, width, height, depth) {
-  const wall = new THREE.Mesh(
-    new THREE.BoxGeometry(width, height, depth),
-    new THREE.MeshStandardMaterial({ color: 0x424b4d, roughness: 0.8 }),
-  );
-  wall.position.set(x, y, z);
-  wall.castShadow = true;
-  wall.receiveShadow = true;
-  scene.add(wall);
-  obstacles.push(wall);
-}
-
-function addObstacle(x, y, z, width, height, depth) {
-  const hitbox = new THREE.Mesh(
-    new THREE.BoxGeometry(width, height, depth),
-    new THREE.MeshBasicMaterial({ visible: false }),
-  );
-  hitbox.position.set(x, y, z);
-  obstacles.push(hitbox);
-
-  const crateNames = ["crate-medium.glb", "crate-wide.glb", "crate-small.glb"];
-  const crateName = crateNames[obstacles.length % crateNames.length];
-  gltfLoader.load(`${ASSET_BASE}${crateName}`, (gltf) => {
-    const crate = gltf.scene;
-    crate.position.set(x, 0, z);
-    crate.scale.set(width / 2, height / 1.8, depth / 2);
-    crate.traverse((object) => {
-      if (object.isMesh) {
-        object.castShadow = true;
-        object.receiveShadow = true;
-      }
-    });
-    scene.add(crate);
-  });
 }
 
 async function loadGlb(name) {
@@ -157,130 +116,64 @@ async function loadGlb(name) {
   return model;
 }
 
-async function loadCityGlb(base, name) {
-  const gltf = await gltfLoader.loadAsync(`${base}${name}`);
-  const model = gltf.scene;
-  model.traverse((object) => {
+async function loadHorrorScene() {
+  const gltf = await gltfLoader.loadAsync(HORROR_ASSET);
+  const environment = gltf.scene;
+  environment.scale.setScalar(ENVIRONMENT_SCALE);
+  scene.add(environment);
+  environment.updateMatrixWorld(true);
+  environment.traverse((object) => {
     if (object.isMesh) {
       object.castShadow = true;
       object.receiveShadow = true;
     }
   });
-  return model;
-}
+  environmentModel = environment;
 
-function fitCityModel(model, targetWidth, targetHeight, targetDepth) {
-  model.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(model);
-  const size = box.getSize(new THREE.Vector3());
-  const scale = Math.min(
-    targetWidth / Math.max(size.x, 0.001),
-    targetHeight / Math.max(size.y, 0.001),
-    targetDepth / Math.max(size.z, 0.001),
-  );
-  model.scale.multiplyScalar(scale);
-  model.updateMatrixWorld(true);
-  const fittedBox = new THREE.Box3().setFromObject(model);
-  const fittedCenter = fittedBox.getCenter(new THREE.Vector3());
-  model.position.x -= fittedCenter.x;
-  model.position.z -= fittedCenter.z;
-  model.position.y -= fittedBox.min.y;
-  return model;
-}
+  environment.traverse((object) => {
+    if (object.name.startsWith("Arbol") && object.children.length > 0) {
+      const trunkBounds = new THREE.Box3().setFromObject(object.children[0]);
+      const trunkSize = trunkBounds.getSize(new THREE.Vector3());
+      const center = trunkBounds.getCenter(new THREE.Vector3());
+      obstacles.push({
+        x: center.x,
+        z: center.z,
+        radius: THREE.MathUtils.clamp(Math.max(trunkSize.x, trunkSize.z) * 0.16, 0.55, 1.2),
+      });
+    }
+  });
 
-async function addCityRoad(x, z, name = "road-straight.glb", rotation = 0) {
-  const model = await loadCityGlb(ROADS_ASSET_BASE, name);
-  fitCityModel(model, 6, 0.35, 6);
-  model.position.set(x, 0.015, z);
-  model.rotation.y = rotation;
-  scene.add(model);
-}
-
-async function addCityBuilding(x, z, name, width, depth, rotation = 0) {
-  const model = await loadCityGlb(SUBURBAN_ASSET_BASE, name);
-  fitCityModel(model, width * 1.35, 10.5, depth * 1.35);
-  model.position.set(x, 0, z);
-  model.rotation.y = rotation;
-  scene.add(model);
-
-  const hitbox = new THREE.Mesh(
-    new THREE.BoxGeometry(width * 1.35, 10.5, depth * 1.35),
-    new THREE.MeshBasicMaterial({ visible: false }),
-  );
-  hitbox.position.set(x, 5.25, z);
-  hitbox.updateMatrixWorld(true);
-  obstacles.push(hitbox);
-}
-
-async function addCityProp(x, z, name, scale = 1, rotation = 0) {
-  const model = await loadCityGlb(ROADS_ASSET_BASE, name);
-  model.position.set(x, 0, z);
-  model.rotation.y = rotation;
-  model.scale.setScalar(scale);
-  scene.add(model);
-}
-
-async function addCityCar(x, z, name, rotation = 0) {
-  const model = await loadCityGlb(CAR_ASSET_BASE, name);
-  fitCityModel(model, 7.2, 3.3, 3.6);
-  model.position.set(x, 0, z);
-  model.rotation.y = rotation;
-  scene.add(model);
-
-  const hitbox = new THREE.Mesh(
-    new THREE.BoxGeometry(7.2, 3.3, 3.6),
-    new THREE.MeshBasicMaterial({ visible: false }),
-  );
-  hitbox.position.set(x, 1.65, z);
-  hitbox.rotation.y = rotation;
-  hitbox.updateMatrixWorld(true);
-  obstacles.push(hitbox);
-}
-
-async function buildCity() {
-  for (let z = -30; z <= 30; z += 6) {
-    await addCityRoad(0, z, "road-straight.glb", Math.PI / 2);
-    await addCityRoad(-18, z, "road-straight.glb", Math.PI / 2);
-    await addCityRoad(18, z, "road-straight.glb", Math.PI / 2);
+  const cabin = environment.getObjectByName("Cabin8_5");
+  if (cabin) {
+    const bounds = new THREE.Box3().setFromObject(cabin);
+    obstacles.push({
+      minX: bounds.min.x,
+      maxX: bounds.max.x,
+      minZ: bounds.min.z,
+      maxZ: bounds.max.z,
+    });
   }
-  await addCityRoad(-18, 0, "road-crossroad.glb");
-  await addCityRoad(0, 0, "road-crossroad.glb");
-  await addCityRoad(18, 0, "road-crossroad.glb");
+}
 
-  await addCityBuilding(-9, -24, "building-type-a.glb", 12, 10);
-  await addCityBuilding(-9, -12, "building-type-c.glb", 12, 10);
-  await addCityBuilding(9, -24, "building-type-f.glb", 12, 10);
-  await addCityBuilding(9, -12, "building-type-h.glb", 12, 10);
-  await addCityBuilding(-27, -24, "building-type-k.glb", 12, 10);
-  await addCityBuilding(-27, 12, "building-type-m.glb", 12, 10);
-  await addCityBuilding(27, 24, "building-type-r.glb", 12, 10);
-  await addCityBuilding(27, 12, "building-type-u.glb", 12, 10);
-  await addCityBuilding(-9, 24, "building-type-d.glb", 12, 10);
-  await addCityBuilding(9, 24, "building-type-i.glb", 12, 10);
-
-  const trees = [
-    [-14, -5], [-14, 5], [14, -5], [14, 5],
-    [-30, -5], [30, 5], [-30, 18], [30, -18],
-    [-5, 29], [5, -29], [-5, 14], [5, -14],
-  ];
-  for (const [x, z] of trees) {
-    const model = await loadCityGlb(SUBURBAN_ASSET_BASE, "tree-large.glb");
-    fitCityModel(model, 2.4, 5.5, 2.4);
-    model.position.set(x, 0, z);
-    scene.add(model);
+function isPositionBlocked(x, z, radius) {
+  for (const obstacle of obstacles) {
+    if (obstacle.radius !== undefined) {
+      const dx = x - obstacle.x;
+      const dz = z - obstacle.z;
+      const combinedRadius = radius + obstacle.radius;
+      if (dx * dx + dz * dz < combinedRadius * combinedRadius) {
+        return true;
+      }
+    } else if (
+      x + radius > obstacle.minX &&
+      x - radius < obstacle.maxX &&
+      z + radius > obstacle.minZ &&
+      z - radius < obstacle.maxZ
+    ) {
+      return true;
+    }
   }
-
-  await addCityProp(-5, -7, "light-square.glb", 1);
-  await addCityProp(5, 7, "light-square.glb", 1);
-  await addCityProp(-5, 7, "construction-barrier.glb", 1);
-  await addCityProp(5, -7, "construction-barrier.glb", 1);
-
-  await addCityCar(-18, -5, "police.glb", Math.PI / 2);
-  await addCityCar(-18, 7, "taxi.glb", Math.PI / 2);
-  await addCityCar(18, -8, "sedan.glb", -Math.PI / 2);
-  await addCityCar(18, 11, "van.glb", -Math.PI / 2);
-  await addCityCar(0, 18, "suv.glb", 0);
-  await addCityCar(0, -18, "sedan-sports.glb", Math.PI);
+  return false;
 }
 
 async function loadWeaponModels() {
@@ -338,7 +231,30 @@ function createEnemy(index, template, animations) {
   enemy.add(hitbox);
 
   const angle = (index / ENEMY_COUNT) * Math.PI * 2;
-  enemy.position.set(Math.cos(angle) * 24, 0, Math.sin(angle) * 24);
+  const spawnPosition = new THREE.Vector3(
+    camera.position.x + Math.cos(angle) * 24,
+    0,
+    camera.position.z + Math.sin(angle) * 24,
+  );
+  if (isPositionBlocked(spawnPosition.x, spawnPosition.z, ENEMY_RADIUS)) {
+    let foundOpenPosition = false;
+    for (let distance = 0.75; distance <= 6 && !foundOpenPosition; distance += 0.75) {
+      for (let direction = 0; direction < 16; direction += 1) {
+        const offsetAngle = (direction / 16) * Math.PI * 2;
+        const candidateX = spawnPosition.x + Math.cos(offsetAngle) * distance;
+        const candidateZ = spawnPosition.z + Math.sin(offsetAngle) * distance;
+        if (!isPositionBlocked(candidateX, candidateZ, ENEMY_RADIUS)) {
+          spawnPosition.set(candidateX, 0, candidateZ);
+          foundOpenPosition = true;
+          break;
+        }
+      }
+    }
+    if (!foundOpenPosition) {
+      throw new Error("找不到不與樹木或房屋重疊的敵人出生點。");
+    }
+  }
+  enemy.position.copy(spawnPosition);
   const mixer = new THREE.AnimationMixer(model);
   const walkAction = mixer.clipAction(animations.walk);
   const attackAction = mixer.clipAction(animations.attack);
@@ -401,16 +317,18 @@ function shoot() {
   state.lastShot = now;
   state.ammo -= 1;
   raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-  const hits = raycaster.intersectObjects(enemies, true);
+  const hits = raycaster.intersectObjects([environmentModel, ...enemies], true);
   if (hits.length > 0) {
     const enemy = hits[0].object.userData.enemyRoot;
-    enemy.userData.health -= weapon.damage;
-    showHitMarker();
-    if (enemy.userData.health <= 0) {
-      scene.remove(enemy);
-      enemies.splice(enemies.indexOf(enemy), 1);
-      if (enemies.length === 0) {
-        endGame("MISSION COMPLETE", "所有敵人已被擊倒。");
+    if (enemy) {
+      enemy.userData.health -= weapon.damage;
+      showHitMarker();
+      if (enemy.userData.health <= 0) {
+        scene.remove(enemy);
+        enemies.splice(enemies.indexOf(enemy), 1);
+        if (enemies.length === 0) {
+          endGame("MISSION COMPLETE", "所有敵人已被擊倒。");
+        }
       }
     }
   }
@@ -451,30 +369,13 @@ function updatePlayer(delta) {
 
   direction.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), state.yaw);
   const movement = direction.multiplyScalar(delta * 8);
-  const playerRadius = 0.65;
-
-  function isBlocked(x, z) {
-    for (const obstacle of obstacles) {
-      obstacle.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(obstacle);
-      if (
-        x + playerRadius > box.min.x &&
-        x - playerRadius < box.max.x &&
-        z + playerRadius > box.min.z &&
-        z - playerRadius < box.max.z
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
 
   const nextX = THREE.MathUtils.clamp(
     camera.position.x + movement.x,
     -ARENA_SIZE / 2 + 1.5,
     ARENA_SIZE / 2 - 1.5,
   );
-  if (!isBlocked(nextX, camera.position.z)) {
+  if (!isPositionBlocked(nextX, camera.position.z, PLAYER_RADIUS)) {
     camera.position.x = nextX;
   }
 
@@ -483,7 +384,7 @@ function updatePlayer(delta) {
     -ARENA_SIZE / 2 + 1.5,
     ARENA_SIZE / 2 - 1.5,
   );
-  if (!isBlocked(camera.position.x, nextZ)) {
+  if (!isPositionBlocked(camera.position.x, nextZ, PLAYER_RADIUS)) {
     camera.position.z = nextZ;
   }
   camera.position.y = PLAYER_HEIGHT;
@@ -549,14 +450,24 @@ function updateEnemyArrows(delta) {
   for (let index = enemyArrows.length - 1; index >= 0; index -= 1) {
     const arrow = enemyArrows[index];
     const previousPosition = arrow.position.clone();
-    arrow.position.addScaledVector(arrow.userData.direction, ENEMY_ARROW_SPEED * delta);
-    arrow.userData.age += delta;
+    const stepDistance = ENEMY_ARROW_SPEED * delta;
+    const nextPosition = previousPosition.clone().addScaledVector(arrow.userData.direction, stepDistance);
 
-    const closestPoint = new THREE.Line3(previousPosition, arrow.position).closestPointToPoint(
+    const closestPoint = new THREE.Line3(previousPosition, nextPosition).closestPointToPoint(
       camera.position,
       true,
       new THREE.Vector3(),
     );
+    arrowRaycaster.set(previousPosition, arrow.userData.direction);
+    arrowRaycaster.far = stepDistance;
+    const environmentHits = arrowRaycaster.intersectObject(environmentModel, true);
+    const playerDistance = previousPosition.distanceTo(closestPoint);
+    if (environmentHits.length > 0 && environmentHits[0].distance < playerDistance) {
+      scene.remove(arrow);
+      enemyArrows.splice(index, 1);
+      continue;
+    }
+
     if (closestPoint.distanceTo(camera.position) < 0.65) {
       scene.remove(arrow);
       enemyArrows.splice(index, 1);
@@ -564,7 +475,11 @@ function updateEnemyArrows(delta) {
       if (!state.playing) {
         return;
       }
-    } else if (arrow.userData.age > ENEMY_ARROW_LIFETIME) {
+    } else {
+      arrow.position.copy(nextPosition);
+      arrow.userData.age += delta;
+    }
+    if (enemyArrows[index] === arrow && arrow.userData.age > ENEMY_ARROW_LIFETIME) {
       scene.remove(arrow);
       enemyArrows.splice(index, 1);
     }
@@ -600,10 +515,30 @@ function updateEnemies(delta) {
       }
     }
 
+    let movementDirection = null;
     if (distance > ENEMY_STOP_DISTANCE) {
-      enemy.position.addScaledVector(toPlayer.normalize(), delta * enemy.userData.speed);
+      movementDirection = toPlayer.clone().normalize();
     } else if (distance < ENEMY_RETREAT_DISTANCE) {
-      enemy.position.addScaledVector(toPlayer.normalize(), -delta * enemy.userData.speed);
+      movementDirection = toPlayer.clone().normalize().negate();
+    }
+    if (movementDirection) {
+      const movement = movementDirection.multiplyScalar(delta * enemy.userData.speed);
+      const nextX = THREE.MathUtils.clamp(
+        enemy.position.x + movement.x,
+        -ARENA_SIZE / 2 + 1.5,
+        ARENA_SIZE / 2 - 1.5,
+      );
+      if (!isPositionBlocked(nextX, enemy.position.z, ENEMY_RADIUS)) {
+        enemy.position.x = nextX;
+      }
+      const nextZ = THREE.MathUtils.clamp(
+        enemy.position.z + movement.z,
+        -ARENA_SIZE / 2 + 1.5,
+        ARENA_SIZE / 2 - 1.5,
+      );
+      if (!isPositionBlocked(enemy.position.x, nextZ, ENEMY_RADIUS)) {
+        enemy.position.z = nextZ;
+      }
     }
     if (inAttackRange) {
       enemy.userData.fireTimer -= delta;
@@ -633,9 +568,16 @@ async function startGame() {
 
   state.loading = true;
   ui.startButton.disabled = true;
-  ui.startButton.textContent = "載入敵人中…";
+  ui.startButton.textContent = "載入場景與敵人中…";
+  let loadingAsset = HORROR_ASSET;
   try {
     requestGamePointerLock();
+    if (!environmentPromise) {
+      environmentPromise = loadHorrorScene();
+    }
+    await environmentPromise;
+
+    loadingAsset = ENEMY_ASSET;
     if (!enemyAssetPromise) {
       enemyAssetPromise = gltfLoader.loadAsync(ENEMY_ASSET).catch((error) => {
         enemyAssetPromise = null;
@@ -653,6 +595,8 @@ async function startGame() {
     }
     enemies.length = 0;
     clearEnemyArrows();
+    camera.position.set(PLAYER_SPAWN.x, PLAYER_HEIGHT, PLAYER_SPAWN.z);
+    camera.rotation.set(0, 0, 0);
     for (let index = 0; index < ENEMY_COUNT; index += 1) {
       createEnemy(index, gltf.scene, animations);
     }
@@ -665,16 +609,20 @@ async function startGame() {
     state.yaw = 0;
     state.pitch = 0;
     state.lastShot = -Infinity;
-    camera.position.set(0, PLAYER_HEIGHT, 12);
-    camera.rotation.set(0, 0, 0);
     setWeapon("pistol");
     updateHud();
     ui.message.classList.add("hidden");
   } catch (error) {
-    console.error(`無法載入敵人模型 ${ENEMY_ASSET}`, error);
+    console.error(`無法載入模型 ${loadingAsset}`, error);
     document.exitPointerLock();
-    ui.message.querySelector("h1").textContent = "敵人載入失敗";
-    ui.message.querySelector("p").textContent = "請確認 assets/emey.glb 存在且包含 walk、attack 動畫。";
+    if (loadingAsset === HORROR_ASSET) {
+      environmentPromise = null;
+      ui.message.querySelector("h1").textContent = "場景載入失敗";
+      ui.message.querySelector("p").textContent = "請確認 assets/horror.glb 存在且為有效的 GLB 場景。";
+    } else {
+      ui.message.querySelector("h1").textContent = "敵人載入失敗";
+      ui.message.querySelector("p").textContent = "請確認 assets/emey.glb 存在且包含 walk、attack 動畫。";
+    }
     ui.message.classList.remove("hidden");
     ui.startButton.textContent = "重試";
   } finally {

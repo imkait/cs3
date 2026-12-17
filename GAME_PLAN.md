@@ -42,7 +42,7 @@
 
 ## 美術風格
 
-城市街區射擊場景：道路與街道物件使用 Kenney City Kit Roads，住宅與樹木使用 Kenney City Kit Suburban 2.0，停車與街道車輛使用 Kenney Car Kit；武器與彈藥夾使用 Kenney Blaster Kit 2.1。
+恐怖森林與木屋場景使用 `assets/horror.glb`；武器與彈藥夾使用 Kenney Blaster Kit 2.1。
 
 ## 預計功能
 
